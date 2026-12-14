@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -13,7 +14,7 @@ namespace FileConverterUltimateApp
 {
     internal sealed class ConversionService
     {
-        public List<ConversionResult> Convert(ConversionRequest request, Action<string> log)
+        public List<ConversionResult> Convert(ConversionRequest request, Action<string> log, Action<ConversionProgress> progress)
         {
             if (request == null)
             {
@@ -24,12 +25,12 @@ namespace FileConverterUltimateApp
 
             if (request.IsZipBatch)
             {
-                return ConvertZipEntries(request, log);
+                return ConvertZipEntries(request, log, progress);
             }
 
             return new List<ConversionResult>
             {
-                ConvertInput(request.InputPath, request.InputPath, BuildOutputPath(request.InputPath, request), request, log)
+                ConvertInput(request.InputPath, request.InputPath, BuildOutputPath(request.InputPath, request), request, log, progress)
             };
         }
 
@@ -78,7 +79,7 @@ namespace FileConverterUltimateApp
             };
         }
 
-        private static List<ConversionResult> ConvertZipEntries(ConversionRequest request, Action<string> log)
+        private static List<ConversionResult> ConvertZipEntries(ConversionRequest request, Action<string> log, Action<ConversionProgress> progress)
         {
             string tempFolder = Path.Combine(Path.GetTempPath(), "FileConverterUltimate", Guid.NewGuid().ToString("N"));
             List<ConversionResult> results = new List<ConversionResult>();
@@ -117,7 +118,12 @@ namespace FileConverterUltimateApp
                             }
 
                             string outputPath = BuildZipOutputPath(entryName, request);
-                            results.Add(ConvertInput(tempInputPath, entryName, outputPath, request, log));
+                            int batchIndex = index;
+                            results.Add(ConvertInput(tempInputPath, entryName, outputPath, request, log, itemProgress =>
+                            {
+                                int overallPercent = (int)Math.Round(((batchIndex + (itemProgress.Percent / 100d)) / fileEntries.Count) * 100d);
+                                progress?.Invoke(new ConversionProgress(overallPercent, itemProgress.Message));
+                            }));
                         }
                         catch (Exception ex)
                         {
@@ -149,7 +155,7 @@ namespace FileConverterUltimateApp
             return results;
         }
 
-        private static ConversionResult ConvertInput(string inputPath, string displayName, string outputPath, ConversionRequest request, Action<string> log)
+        private static ConversionResult ConvertInput(string inputPath, string displayName, string outputPath, ConversionRequest request, Action<string> log, Action<ConversionProgress> progress)
         {
             string extension = Path.GetExtension(inputPath).ToLowerInvariant();
             if (!request.Option.InputExtensions.Contains(extension))
@@ -159,8 +165,11 @@ namespace FileConverterUltimateApp
 
             try
             {
-                log("Converting " + Path.GetFileName(displayName) + " to " + request.Option.OutputExtension + ".");
-                ConvertSingle(inputPath, outputPath, request, log);
+                string fileName = Path.GetFileName(displayName);
+                log("Converting " + fileName + " to " + request.Option.OutputExtension + ".");
+                progress?.Invoke(new ConversionProgress(0, "Converting " + fileName));
+                ConvertSingle(inputPath, outputPath, request, log, progress);
+                progress?.Invoke(new ConversionProgress(100, "Finished " + fileName));
                 return new ConversionResult
                 {
                     InputFile = displayName,
@@ -214,7 +223,7 @@ namespace FileConverterUltimateApp
             return Path.Combine(outputDirectory, Path.GetFileNameWithoutExtension(normalizedEntryPath) + request.Option.OutputExtension);
         }
 
-        private static void ConvertSingle(string inputPath, string outputPath, ConversionRequest request, Action<string> log)
+        private static void ConvertSingle(string inputPath, string outputPath, ConversionRequest request, Action<string> log, Action<ConversionProgress> progress)
         {
             switch (request.Option.Id)
             {
@@ -255,16 +264,16 @@ namespace FileConverterUltimateApp
                 case "mp3-mp4":
                 case "wav-mp4":
                 case "m4a-mp4":
-                    ConvertAudioToVideo(inputPath, outputPath, request);
+                    ConvertAudioToVideo(inputPath, outputPath, request, progress);
                     return;
                 default:
                     if (IsRcaVoc(request.Option, inputPath))
                     {
-                        ConvertRcaVoc(inputPath, outputPath, request.Option.OutputExtension, log);
+                        ConvertRcaVoc(inputPath, outputPath, request.Option.OutputExtension, log, progress);
                     }
                     else
                     {
-                        ConvertWithFfmpeg(inputPath, outputPath, request.Option.OutputExtension, log);
+                        ConvertWithFfmpeg(inputPath, outputPath, request.Option.OutputExtension, log, progress);
                     }
                     return;
             }
@@ -292,7 +301,7 @@ namespace FileConverterUltimateApp
             }
         }
 
-        private static void ConvertRcaVoc(string inputPath, string outputPath, string outputExtension, Action<string> log)
+        private static void ConvertRcaVoc(string inputPath, string outputPath, string outputExtension, Action<string> log, Action<ConversionProgress> progress)
         {
             string devocPath = RequireDependency(DependencyLocator.FindDevoc(), "The bundled RCA VOC decoder is missing.");
             string ffmpegPath = RequireDependency(DependencyLocator.FindFfmpeg(), "FFmpeg is required for RCA VOC conversion.");
@@ -314,7 +323,7 @@ namespace FileConverterUltimateApp
 
                 File.Move(generatedWave, tempWavePath);
                 string codecArguments = GetCodecArguments(outputExtension);
-                RunProcess(ffmpegPath, "-y -i " + Quote(tempWavePath) + " " + codecArguments + " " + Quote(outputPath), "FFmpeg conversion failed after RCA VOC decode.");
+                RunFfmpegProcess(ffmpegPath, "-y -i " + Quote(tempWavePath) + " " + codecArguments + " " + Quote(outputPath), tempWavePath, progress, "FFmpeg conversion failed after RCA VOC decode.");
                 log("Used RCA VOC decoder plus FFmpeg for " + Path.GetFileName(inputPath) + ".");
             }
             finally
@@ -398,7 +407,7 @@ namespace FileConverterUltimateApp
             return text;
         }
 
-        private static void ConvertAudioToVideo(string inputPath, string outputPath, ConversionRequest request)
+        private static void ConvertAudioToVideo(string inputPath, string outputPath, ConversionRequest request, Action<ConversionProgress> progress)
         {
             string ffmpegPath = RequireDependency(DependencyLocator.FindFfmpeg(), "FFmpeg is required for audio to video conversions.");
             string imageFilter = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p";
@@ -415,7 +424,7 @@ namespace FileConverterUltimateApp
             string arguments = "-loglevel error -nostats -y -i " + Quote(inputPath) + videoInput +
                 " -filter_complex \"" + source + overlay + "[video]\" -map 0:a -map \"[video]\" -shortest -c:v libx264 -preset veryfast -c:a aac -b:a 192k " + Quote(outputPath);
 
-            RunProcess(ffmpegPath, arguments, "Audio to MP4 conversion failed.");
+            RunFfmpegProcess(ffmpegPath, arguments, inputPath, progress, "Audio to MP4 conversion failed.");
         }
 
         private static string EscapeDrawText(string value)
@@ -429,11 +438,16 @@ namespace FileConverterUltimateApp
                 .Replace("\n", "\\n");
         }
 
-        private static void ConvertWithFfmpeg(string inputPath, string outputPath, string outputExtension, Action<string> log)
+        private static void ConvertWithFfmpeg(string inputPath, string outputPath, string outputExtension, Action<string> log, Action<ConversionProgress> progress)
         {
             string ffmpegPath = RequireDependency(DependencyLocator.FindFfmpeg(), "FFmpeg is required for this conversion.");
+            if (IsProtectedMedia(inputPath))
+            {
+                throw new InvalidOperationException("This video appears to be DRM-protected. Protected M4V or MP4 files must be downloaded or obtained in an unprotected format before they can be converted.");
+            }
+
             string codecArguments = GetCodecArguments(outputExtension);
-            RunProcess(ffmpegPath, "-loglevel error -nostats -y -i " + Quote(inputPath) + " " + codecArguments + " " + Quote(outputPath), "FFmpeg conversion failed.");
+            RunFfmpegProcess(ffmpegPath, "-loglevel error -nostats -y -i " + Quote(inputPath) + " " + codecArguments + " " + Quote(outputPath), inputPath, progress, "FFmpeg conversion failed.");
             log("Used FFmpeg for " + Path.GetFileName(inputPath) + ".");
         }
 
@@ -454,11 +468,11 @@ namespace FileConverterUltimateApp
                 case ".wav":
                     return "-vn -codec:a pcm_s16le";
                 case ".mov":
-                    return "-c:v libx264 -c:a aac -movflags +faststart";
+                    return "-map 0:v? -map 0:a? -sn -dn -c:v libx264 -c:a aac -movflags +faststart";
                 case ".mp4":
-                    return "-c:v libx264 -c:a aac -movflags +faststart";
+                    return "-map 0:v? -map 0:a? -sn -dn -c:v libx264 -c:a aac -movflags +faststart";
                 case ".m4v":
-                    return "-c:v libx264 -c:a aac";
+                    return "-map 0:v? -map 0:a? -sn -dn -c:v libx264 -c:a aac";
                 default:
                     return string.Empty;
             }
@@ -780,6 +794,121 @@ namespace FileConverterUltimateApp
                 {
                     throw new InvalidOperationException(errorPrefix + Environment.NewLine + standardError + Environment.NewLine + standardOutput);
                 }
+            }
+        }
+
+        private static void RunFfmpegProcess(string fileName, string arguments, string inputPath, Action<ConversionProgress> progress, string errorPrefix)
+        {
+            double durationSeconds = GetMediaDurationSeconds(inputPath);
+            StringBuilder standardError = new StringBuilder();
+
+            using (Process process = new Process())
+            {
+                process.StartInfo = new ProcessStartInfo
+                {
+                    FileName = fileName,
+                    Arguments = "-progress pipe:1 " + arguments,
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true
+                };
+
+                process.OutputDataReceived += (sender, eventArgs) => ReportFfmpegProgress(eventArgs.Data, durationSeconds, progress);
+                process.ErrorDataReceived += (sender, eventArgs) =>
+                {
+                    if (!string.IsNullOrWhiteSpace(eventArgs.Data))
+                    {
+                        lock (standardError)
+                        {
+                            standardError.AppendLine(eventArgs.Data);
+                        }
+                    }
+                };
+
+                process.Start();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                process.WaitForExit();
+                process.WaitForExit();
+
+                if (process.ExitCode != 0)
+                {
+                    throw new InvalidOperationException(errorPrefix + Environment.NewLine + standardError.ToString());
+                }
+            }
+        }
+
+        private static void ReportFfmpegProgress(string value, double durationSeconds, Action<ConversionProgress> progress)
+        {
+            if (progress == null || string.IsNullOrWhiteSpace(value))
+            {
+                return;
+            }
+
+            if (value.StartsWith("out_time_us=", StringComparison.OrdinalIgnoreCase))
+            {
+                long microseconds;
+                if (durationSeconds > 0d && long.TryParse(value.Substring("out_time_us=".Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out microseconds))
+                {
+                    int percent = (int)Math.Min(99d, Math.Floor((microseconds / 1000000d) / durationSeconds * 100d));
+                    progress(new ConversionProgress(percent, "Converting: " + percent + "%"));
+                }
+            }
+            else if (value.Equals("progress=end", StringComparison.OrdinalIgnoreCase))
+            {
+                progress(new ConversionProgress(100, "Conversion complete: 100%"));
+            }
+        }
+
+        private static double GetMediaDurationSeconds(string inputPath)
+        {
+            string probeOutput = GetProbeOutput(inputPath, "-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1");
+            double duration;
+            return double.TryParse(probeOutput.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out duration) ? duration : 0d;
+        }
+
+        private static bool IsProtectedMedia(string inputPath)
+        {
+            string extension = Path.GetExtension(inputPath);
+            if (!extension.Equals(".m4v", StringComparison.OrdinalIgnoreCase) &&
+                !extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase) &&
+                !extension.Equals(".mov", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string probeOutput = GetProbeOutput(inputPath, "-v error -show_entries stream=codec_tag_string -of default=noprint_wrappers=1");
+            return probeOutput.IndexOf("codec_tag_string=drmi", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   probeOutput.IndexOf("codec_tag_string=drms", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string GetProbeOutput(string inputPath, string arguments)
+        {
+            string ffprobePath = DependencyLocator.FindFfprobe();
+            if (string.IsNullOrWhiteSpace(ffprobePath) || !File.Exists(inputPath))
+            {
+                return string.Empty;
+            }
+
+            using (Process process = new Process())
+            {
+                process.StartInfo = new ProcessStartInfo
+                {
+                    FileName = ffprobePath,
+                    Arguments = arguments + " " + Quote(inputPath),
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true
+                };
+
+                process.Start();
+                Task<string> standardOutputTask = process.StandardOutput.ReadToEndAsync();
+                Task<string> standardErrorTask = process.StandardError.ReadToEndAsync();
+                process.WaitForExit();
+                Task.WaitAll(standardOutputTask, standardErrorTask);
+                return process.ExitCode == 0 ? standardOutputTask.Result : string.Empty;
             }
         }
 
