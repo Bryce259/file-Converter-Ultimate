@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -30,16 +31,18 @@ namespace FileConverterUltimateApp
         private readonly TextBox _textOverlayTextBox = new TextBox();
         private readonly TextBox _logTextBox = new TextBox();
         private readonly Label _statusLabel = new Label();
+        private readonly ProgressBar _progressBar = new ProgressBar();
         private readonly ConversionService _conversionService = new ConversionService();
         private readonly List<ConversionOption> _options = ConversionService.GetOptions();
+        private int _lastAnnouncedProgress = -1;
 
         public MainForm()
         {
             Text = "File Converter Ultimate";
             Width = 920;
-            Height = 790;
+            Height = 840;
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new System.Drawing.Size(860, 710);
+            MinimumSize = new System.Drawing.Size(860, 760);
 
             Font = new System.Drawing.Font("Segoe UI", 10F);
 
@@ -167,10 +170,22 @@ namespace FileConverterUltimateApp
             _statusLabel.Top = 566;
             _statusLabel.Width = 620;
             _statusLabel.Text = "Ready";
+            _statusLabel.AccessibleName = "Conversion status";
+            _statusLabel.AccessibleRole = AccessibleRole.StatusBar;
 
-            Label logLabel = new Label { Left = 20, Top = 616, Width = 200, Text = "Status log" };
+            _progressBar.Left = 20;
+            _progressBar.Top = 602;
+            _progressBar.Width = 820;
+            _progressBar.Height = 18;
+            _progressBar.Minimum = 0;
+            _progressBar.Maximum = 100;
+            _progressBar.Style = ProgressBarStyle.Continuous;
+            _progressBar.AccessibleName = "Conversion progress";
+            _progressBar.AccessibleDescription = "Shows the current conversion progress as a percentage.";
+
+            Label logLabel = new Label { Left = 20, Top = 636, Width = 200, Text = "Status log" };
             _logTextBox.Left = 20;
-            _logTextBox.Top = 640;
+            _logTextBox.Top = 660;
             _logTextBox.Width = 820;
             _logTextBox.Height = 72;
             _logTextBox.Multiline = true;
@@ -198,6 +213,7 @@ namespace FileConverterUltimateApp
             Controls.Add(_textOverlayTextBox);
             Controls.Add(_convertButton);
             Controls.Add(_statusLabel);
+            Controls.Add(_progressBar);
             Controls.Add(logLabel);
             Controls.Add(_logTextBox);
 
@@ -206,9 +222,10 @@ namespace FileConverterUltimateApp
             Shown += MainForm_Shown;
         }
 
-        private void MainForm_Shown(object sender, EventArgs e)
+        private async void MainForm_Shown(object sender, EventArgs e)
         {
             _conversionListBox.Focus();
+            await CheckForUpdatesAsync();
         }
 
         private void BrowseInputButton_Click(object sender, EventArgs e)
@@ -253,7 +270,7 @@ namespace FileConverterUltimateApp
             using (OpenFileDialog dialog = new OpenFileDialog())
             {
                 dialog.Title = "Choose a background image";
-                dialog.Filter = "Images|*.png;*.jpg;*.jpeg;*.bmp;*.gif|All files (*.*)|*.*";
+                dialog.Filter = "Images|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.heic;*.heif|All files (*.*)|*.*";
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
                     _backgroundImageTextBox.Text = dialog.FileName;
@@ -293,6 +310,7 @@ namespace FileConverterUltimateApp
                 ToggleUi(false);
                 AppendLog("Starting conversion.");
                 _statusLabel.Text = "Converting";
+                ResetProgress();
 
                 ConversionRequest request = new ConversionRequest
                 {
@@ -306,7 +324,7 @@ namespace FileConverterUltimateApp
                 };
 
                 Directory.CreateDirectory(request.OutputDirectory);
-                List<ConversionResult> results = await Task.Run(() => _conversionService.Convert(request, AppendLog));
+                List<ConversionResult> results = await Task.Run(() => _conversionService.Convert(request, AppendLog, ReportProgress));
                 int successCount = results.Count(result => result.Success);
                 int failCount = results.Count(result => !result.Success && !result.Message.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase));
                 int skippedCount = results.Count(result => !result.Success && result.Message.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase));
@@ -384,6 +402,75 @@ namespace FileConverterUltimateApp
             _backgroundImageTextBox.Enabled = ready && string.Equals(Convert.ToString(_backgroundComboBox.SelectedItem), "Image", StringComparison.OrdinalIgnoreCase);
             _browseBackgroundButton.Enabled = ready && string.Equals(Convert.ToString(_backgroundComboBox.SelectedItem), "Image", StringComparison.OrdinalIgnoreCase);
             _textOverlayTextBox.Enabled = ready;
+        }
+
+        private void ResetProgress()
+        {
+            _lastAnnouncedProgress = -1;
+            _progressBar.Value = 0;
+        }
+
+        private void ReportProgress(ConversionProgress progress)
+        {
+            if (progress == null)
+            {
+                return;
+            }
+
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<ConversionProgress>(ReportProgress), progress);
+                return;
+            }
+
+            _progressBar.Value = Math.Max(_progressBar.Minimum, Math.Min(_progressBar.Maximum, progress.Percent));
+
+            bool shouldAnnounce = progress.Percent == 0 || progress.Percent == 100 || progress.Percent >= _lastAnnouncedProgress + 5;
+            if (shouldAnnounce)
+            {
+                _lastAnnouncedProgress = progress.Percent;
+                _statusLabel.Text = string.IsNullOrWhiteSpace(progress.Message) ? "Converting: " + progress.Percent + "%" : progress.Message;
+                _statusLabel.AccessibleName = "Conversion status: " + _statusLabel.Text;
+            }
+        }
+
+        private async Task CheckForUpdatesAsync()
+        {
+            UpdateInfo update = await UpdateService.GetAvailableUpdateAsync();
+            if (update == null)
+            {
+                return;
+            }
+
+            string notes = string.IsNullOrWhiteSpace(update.ReleaseNotes) ? "No release notes were provided." : update.ReleaseNotes;
+            DialogResult choice = MessageBox.Show(
+                this,
+                "Version " + update.Version + " is available.\r\n\r\nRelease notes:\r\n" + notes + "\r\n\r\nDownload the update ZIP?",
+                "File Converter Ultimate update",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+
+            if (choice != DialogResult.Yes)
+            {
+                return;
+            }
+
+            try
+            {
+                _statusLabel.Text = "Downloading update";
+                string updatePath = await UpdateService.DownloadUpdateAsync(update);
+                Process.Start("explorer.exe", "/select," + QuoteForProcess(updatePath));
+                MessageBox.Show(this, "The update ZIP was downloaded to:\r\n" + updatePath, "File Converter Ultimate update", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "The update could not be downloaded.\r\n\r\n" + ex.Message, "File Converter Ultimate update", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private static string QuoteForProcess(string path)
+        {
+            return "\"" + path + "\"";
         }
 
         private void EnsureDefaultOutputFolder()
