@@ -17,6 +17,17 @@ namespace FileConverterUltimateApp
             });
         }
 
+        public static string FindFfprobe()
+        {
+            return FindExecutable("ffprobe.exe", new[]
+            {
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Tools", "ffprobe.exe"),
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffprobe.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ffmpeg", "bin", "ffprobe.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "ffmpeg", "bin", "ffprobe.exe")
+            });
+        }
+
         public static string FindDevoc()
         {
             return FindExecutable("devoc.exe", new[]
